@@ -2081,6 +2081,10 @@ def run_live_session(once: bool = False, voice: str = "") -> int:
           confirm_destructive_actions=load_confirm_destructive_actions(),
           language=language,
         )
+        if hasattr(brain, "warm_agent"):
+          brain.warm_agent()
+        elif isinstance(brain, DefaultAgentBrain):
+          brain.warm()
         overlay = ShellOverlayBridge(rdir, language=requested_language if english_fallback else language)
         headphones = is_headphone_output()
         aec = PipeWireAEC(enabled=True, state_dir=rdir)
@@ -2140,7 +2144,7 @@ def run_live_session(once: bool = False, voice: str = "") -> int:
           finally:
             capture.stop()
       finally:
-        if isinstance(brain, PreferredVoiceBrain):
+        if hasattr(brain, "close"):
           brain.close()
         client.close()
   finally:

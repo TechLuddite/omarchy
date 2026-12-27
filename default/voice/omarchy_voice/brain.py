@@ -1574,45 +1574,106 @@ class _ClaudeGuardUnavailable(Exception):
 
 
 _CLAUDE_INTERRUPTED = "Claude's reply was interrupted."
+_WARM_CLAUDE_DELAY_SECS = 1.5
+_WARM_CLAUDE_INIT_TIMEOUT_SECS = 15.0
+
+
+def _iter_stdout_lines(stream):
+  readline = getattr(stream, "readline", None)
+  if callable(readline):
+    while line := readline():
+      yield line
+  else:
+    yield from stream
+
+
+def _terminate_proc_group(proc: subprocess.Popen, *, wait_secs: float = 1.0) -> None:
+  if proc.poll() is None:
+    try:
+      os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+      pass
+    except Exception:
+      with suppress(Exception):
+        proc.terminate()
+    try:
+      proc.wait(timeout=wait_secs)
+    except subprocess.TimeoutExpired:
+      try:
+        os.killpg(proc.pid, signal.SIGKILL)
+      except ProcessLookupError:
+        pass
+      except Exception:
+        with suppress(Exception):
+          proc.kill()
+      with suppress(Exception):
+        proc.wait(timeout=0.5)
+  if proc.stdin is not None:
+    with suppress(OSError, ValueError):
+      proc.stdin.close()
+
+
+def _init_guarded_claude(proc: subprocess.Popen, cancelled: Callable[[], bool]) -> bool:
+  assert proc.stdin is not None and proc.stdout is not None
+  try:
+    proc.stdin.write(json.dumps({
+      "type": "control_request",
+      "request_id": "voice-init",
+      "request": {
+        "subtype": "initialize",
+        "hooks": {"PreToolUse": [
+          {"matcher": "Bash", "hookCallbackIds": ["voice-bash"], "onFailure": "block"},
+        ]},
+      },
+    }) + "\n")
+    proc.stdin.flush()
+    for line in _iter_stdout_lines(proc.stdout):
+      if cancelled():
+        return False
+      event = json.loads(line)
+      if not isinstance(event, dict) or event.get("type") != "control_response":
+        continue
+      init = event["response"]
+      value = init.get("response", {})
+      return (
+        init.get("request_id") == "voice-init"
+        and init.get("subtype") == "success"
+        and value.get("hooks_applied") is True
+        and value.get("hook_on_failure_supported") is True
+      )
+  except (OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError):
+    return False
+  return False
 
 
 def _guarded_claude_reply(
   proc: subprocess.Popen, prompt: str, cancelled: Callable[[], bool], on_tool: Callable[[], None],
-  language: str = "",
+  language: str = "", *, initialized: bool = False, on_complete: Callable[[], None] | None = None,
 ) -> Iterator[str | destructive.Confirmation]:
   # Claude's Agent SDK uses the CLI's private stdin/stdout to register hooks and answer prompts.
   assert proc.stdin is not None and proc.stdout is not None
 
   def send(message: dict) -> None:
     proc.stdin.write(json.dumps(message) + "\n")
+    proc.stdin.flush()
 
-  initialized = False
   streamed = False
   try:
-    send({"type": "control_request", "request_id": "voice-init", "request": {
-      "subtype": "initialize", "hooks": {"PreToolUse": [
-        {"matcher": "Bash", "hookCallbackIds": ["voice-bash"], "onFailure": "block"},
-      ]},
-    }})
+    if not initialized:
+      if not _init_guarded_claude(proc, cancelled):
+        if cancelled():
+          return
+        raise _ClaudeGuardUnavailable
+      initialized = True
+    send({"type": "user", "message": {"role": "user", "content": prompt}})
     pending = {}
-    for line in proc.stdout:
+    for line in _iter_stdout_lines(proc.stdout):
       if cancelled():
         break
       event = json.loads(line)
       if not isinstance(event, dict):
         continue
-      if not initialized:
-        if event.get("type") != "control_response":
-          continue
-        init = event["response"]
-        value = init.get("response", {})
-        if init.get("request_id") != "voice-init" or init.get("subtype") != "success":
-          break
-        if value.get("hooks_applied") is not True or value.get("hook_on_failure_supported") is not True:
-          break
-        initialized = True
-        send({"type": "user", "message": {"role": "user", "content": prompt}})
-      elif event.get("type") == "control_request":
+      if event.get("type") == "control_request":
         on_tool()
         request = event["request"]
         tool_use_id = request.get("tool_use_id")
@@ -1652,6 +1713,8 @@ def _guarded_claude_reply(
           return
       elif event.get("type") == "result":
         if event.get("subtype") == "success" and not event.get("is_error") and isinstance(event.get("result"), str):
+          if on_complete is not None:
+            on_complete()
           if not streamed and event["result"]:
             yield event["result"]
           return
@@ -1663,6 +1726,8 @@ def _guarded_claude_reply(
         if speech:
           streamed = True
           yield speech
+  except _ClaudeGuardUnavailable:
+    raise
   except (OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError):
     pass
   if cancelled():
@@ -1682,6 +1747,7 @@ class DefaultAgentBrain:
     cwd: Path | None = None,
     model: str = "",
     confirm_destructive_actions: bool = True,
+    warm_delay_secs: float = _WARM_CLAUDE_DELAY_SECS,
   ) -> None:
     self.agent_id = agent_id
     self.allow_desktop_actions = allow_desktop_actions
@@ -1690,6 +1756,129 @@ class DefaultAgentBrain:
     self._claude_read_only_notified = False
     self.model = model
     self.name = f"agent:{agent_id}:{model}" if model else f"agent:{agent_id}"
+    self._warm_delay_secs = max(0.0, float(warm_delay_secs))
+    self._warm_lock = threading.Lock()
+    self._warm_ready = threading.Event()
+    self._closed = threading.Event()
+    self._keep_warm = False
+    self._warm_starting = False
+    self._warm_guard_unsupported = False
+    self._warm_proc: subprocess.Popen | None = None
+    self._starting_proc: subprocess.Popen | None = None
+    self._warm_turns = 0
+    self._warm_history_len = 0
+    self._warm_mode: tuple[bool, str] | None = None
+
+  def _can_warm_claude(self) -> bool:
+    return (
+      self.agent_id == "claude"
+      and self.allow_desktop_actions
+      and self.confirm_destructive_actions
+      and not self._warm_guard_unsupported
+    )
+
+  def warm(self, delay_secs: float | None = None) -> None:
+    """Pre-warm a session-scoped guarded Claude CLI process after a short delay (0 tokens until used)."""
+    if not self._can_warm_claude():
+      return
+    wait = self._warm_delay_secs if delay_secs is None else max(0.0, float(delay_secs))
+    with self._warm_lock:
+      if self._closed.is_set():
+        return
+      self._keep_warm = True
+      if self._warm_starting or (self._warm_proc is not None and self._warm_proc.poll() is None):
+        return
+      self._warm_starting = True
+      self._warm_ready.clear()
+    threading.Thread(target=self._warm_worker, args=(wait,), daemon=True).start()
+
+  def _warm_worker(self, delay_secs: float) -> None:
+    proc: subprocess.Popen | None = None
+    try:
+      if delay_secs > 0 and self._closed.wait(delay_secs):
+        return
+      if self._closed.is_set():
+        return
+      cmd = self._build_command(guarded=True)
+      if cmd is None:
+        return
+      work_dir = self.cwd if self.cwd is not None else _default_agent_cwd()
+      proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, bufsize=1, cwd=work_dir, start_new_session=True,
+      )
+      with self._warm_lock:
+        if self._closed.is_set():
+          _terminate_proc_group(proc)
+          proc = None
+          return
+        self._starting_proc = proc
+
+      init_done = threading.Event()
+
+      def _init_watchdog() -> None:
+        deadline = time.monotonic() + _WARM_CLAUDE_INIT_TIMEOUT_SECS
+        while not init_done.wait(timeout=0.1) and proc is not None and proc.poll() is None:
+          if self._closed.is_set() or time.monotonic() >= deadline:
+            _terminate_proc_group(proc)
+            return
+
+      threading.Thread(target=_init_watchdog, daemon=True).start()
+      try:
+        ok = _init_guarded_claude(proc, self._closed.is_set)
+      finally:
+        init_done.set()
+
+      with self._warm_lock:
+        self._starting_proc = None
+        if ok and not self._closed.is_set() and proc.poll() is None:
+          self._warm_proc = proc
+          self._warm_turns = 0
+          self._warm_history_len = 0
+          self._warm_mode = None
+          proc = None
+        else:
+          if not ok and not self._closed.is_set():
+            self._warm_guard_unsupported = True
+    except OSError:
+      pass
+    finally:
+      if proc is not None:
+        _terminate_proc_group(proc)
+      with self._warm_lock:
+        self._starting_proc = None
+        self._warm_starting = False
+        self._warm_ready.set()
+
+  def _take_warm_proc(
+    self, cancel_check: Callable[[], bool] | None,
+  ) -> tuple[subprocess.Popen | None, int, int, tuple[bool, str] | None]:
+    deadline = time.monotonic() + _WARM_CLAUDE_INIT_TIMEOUT_SECS
+    while True:
+      with self._warm_lock:
+        if self._warm_proc is not None:
+          proc = self._warm_proc
+          self._warm_proc = None
+          if proc.poll() is None:
+            return proc, self._warm_turns, self._warm_history_len, self._warm_mode
+          _terminate_proc_group(proc)
+        if not self._warm_starting:
+          return None, 0, 0, None
+      if (cancel_check and cancel_check()) or self._closed.is_set() or time.monotonic() >= deadline:
+        return None, 0, 0, None
+      self._warm_ready.wait(timeout=0.05)
+
+  def close(self) -> None:
+    """Terminate any warm idle Claude process when the voice session ends."""
+    with self._warm_lock:
+      self._closed.set()
+      self._keep_warm = False
+      procs = [p for p in (self._warm_proc, self._starting_proc) if p is not None]
+      self._warm_proc = None
+      self._starting_proc = None
+      self._warm_ready.set()
+    for proc in procs:
+      _terminate_proc_group(proc)
 
   def _build_command(
     self, temp_img: Path | None = None, *, guarded: bool = False, read_only: bool = False,
@@ -1771,7 +1960,13 @@ class DefaultAgentBrain:
           yield voice_phrase(language, "voice.agentNotReady", self.agent_id)
         return
       try:
-        yield from self._stream_command(cmd, cancel_check, guarded, prompt, on_answer, language)
+        if guarded and self._warm_guard_unsupported:
+          raise _ClaudeGuardUnavailable
+        yield from self._stream_command(
+          cmd, cancel_check, guarded, prompt, on_answer, language,
+          user_text=user_text, history=history, reply_instructions=reply_instructions,
+          text_reply=text_reply,
+        )
       except _ClaudeGuardUnavailable:
         if cancel_check and cancel_check():
           return
@@ -1793,13 +1988,35 @@ class DefaultAgentBrain:
 
   def _stream_command(
     self, cmd: list[str], cancel_check: Callable[[], bool] | None, guarded: bool, prompt: str,
-    on_answer: Callable[[], None] | None, language: str,
+    on_answer: Callable[[], None] | None, language: str, *,
+    user_text: str = "", history: list[dict[str, str]] | None = None,
+    reply_instructions: str = "", text_reply: bool = False,
   ) -> Iterator[str | destructive.Confirmation]:
     work_dir = self.cwd if self.cwd is not None else _default_agent_cwd()
-    proc = subprocess.Popen(
-      cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-      text=True, bufsize=1, cwd=work_dir, start_new_session=True,
-    )
+    proc: subprocess.Popen | None = None
+    pre_initialized = False
+    warm_turns = 0
+    if guarded and self._keep_warm:
+      proc, warm_turns, last_hist_len, last_mode = self._take_warm_proc(cancel_check)
+      if proc is not None:
+        pre_initialized = True
+        if warm_turns > 0:
+          # Reuse the live Claude session and prompt cache; only send intervening local turns if any.
+          delta_lines: list[str] = []
+          mode = (text_reply, language)
+          if reply_instructions and mode != last_mode:
+            delta_lines.append(reply_instructions.strip())
+          if history and len(history) > last_hist_len:
+            for turn in history[last_hist_len:][-4:]:
+              role = "User" if turn.get("role") == "user" else "Assistant"
+              delta_lines.append(f"{role}: {turn.get('content', '')}")
+          delta_lines.append(f"User: {user_text}")
+          prompt = "\n".join(delta_lines)
+    if proc is None:
+      proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, bufsize=1, cwd=work_dir, start_new_session=True,
+      )
     assert proc.stdout is not None
     assert proc.stdin is not None
 
@@ -1817,6 +2034,7 @@ class DefaultAgentBrain:
     started = time.monotonic()
     yielded_any = False
     used_tool = False
+    clean_done = False
 
     def mark_tool() -> None:
       nonlocal used_tool
@@ -1824,6 +2042,10 @@ class DefaultAgentBrain:
         used_tool = True
         if on_answer:
           on_answer()
+
+    def mark_complete() -> None:
+      nonlocal clean_done
+      clean_done = True
 
     def _cancel_watchdog() -> None:
       while not done_ev.wait(timeout=0.15) and proc.poll() is None:
@@ -1835,9 +2057,13 @@ class DefaultAgentBrain:
           return
 
     threading.Thread(target=_cancel_watchdog, daemon=True).start()
+    reused = False
     try:
       if guarded:
-        for speech in _guarded_claude_reply(proc, prompt, cancel_check or (lambda: False), mark_tool, language):
+        for speech in _guarded_claude_reply(
+          proc, prompt, cancel_check or (lambda: False), mark_tool, language,
+          initialized=pre_initialized, on_complete=mark_complete,
+        ):
           if cancel_check and cancel_check():
             break
           if not yielded_any and on_answer:
@@ -1850,7 +2076,7 @@ class DefaultAgentBrain:
         with suppress(BrokenPipeError):
           proc.stdin.write(prompt)
           proc.stdin.close()
-        for line in proc.stdout:
+        for line in _iter_stdout_lines(proc.stdout):
           if cancel_check and cancel_check():
             break
           try:
@@ -1869,15 +2095,25 @@ class DefaultAgentBrain:
             yield speech
     finally:
       done_ev.set()
-      if proc.poll() is None:
-        _kill_proc_group(signal.SIGTERM)
-        try:
-          proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-          _kill_proc_group(signal.SIGKILL)
-          proc.wait(timeout=0.5)
-      with suppress(BrokenPipeError):
-        proc.stdin.close()
+      if (
+        guarded
+        and self._keep_warm
+        and clean_done
+        and not (cancel_check and cancel_check())
+        and not self._closed.is_set()
+        and proc.poll() is None
+      ):
+        with self._warm_lock:
+          if not self._closed.is_set() and self._warm_proc is None:
+            self._warm_proc = proc
+            self._warm_turns = warm_turns + 1
+            self._warm_history_len = (len(history) if history is not None else 0) + 2
+            self._warm_mode = (text_reply, language)
+            reused = True
+      if not reused:
+        _terminate_proc_group(proc)
+        if guarded and self._keep_warm and not self._closed.is_set() and not self._warm_guard_unsupported:
+          self.warm(delay_secs=0.5)
     if cancel_check and cancel_check():
       return
     if not yielded_any:
@@ -2581,6 +2817,14 @@ class RoutedVoiceBrain:
     tiers = f"{vision_brain.name}+" if vision_brain is not None and vision_brain is not agent_brain else ""
     self.name = f"router:{router_model}->{tiers}{agent_brain.name}"
 
+  def warm_agent(self) -> None:
+    if hasattr(self.agent_brain, "warm"):
+      self.agent_brain.warm()
+
+  def close(self) -> None:
+    if hasattr(self.agent_brain, "close"):
+      self.agent_brain.close()
+
   def _route_with_confidence(
     self, user_text: str, history: list[dict[str, str]] | None = None
   ) -> tuple[str, dict, tuple[float | None, float]] | None:
@@ -2871,10 +3115,16 @@ class PreferredVoiceBrain:
       self._warming = True
     threading.Thread(target=self._warm_models, daemon=True).start()
 
+  def warm_agent(self) -> None:
+    if self.agent_brain is not None:
+      self.agent_brain.warm()
+
   def close(self) -> None:
     # Let the engine finish a setup it already owns, including its activation and rollback.
     with self._warm_lock:
       self._closed.set()
+    if self.agent_brain is not None:
+      self.agent_brain.close()
 
   def _wait_for_model(self, recipe: str) -> bool:
     deadline = time.monotonic() + self.START_TIMEOUT

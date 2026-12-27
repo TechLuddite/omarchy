@@ -3137,3 +3137,96 @@ pass "Omavoice follows the desktop language with an English fallback and saves a
 "$ROOT/bin/omarchy-voice" brain api google gemini-test
 jq -e '.brain == "api google gemini-test"' "$HOME/.config/omarchy/voice.json"
 pass "omarchy-voice brain saves local, subscription and streaming API preferences"
+
+python3 - "$ROOT" "$TMP_ROOT" <<'PY'
+import json, os, stat, sys, time
+from pathlib import Path
+from unittest.mock import patch
+
+root = Path(sys.argv[1])
+tmp = Path(sys.argv[2])
+sys.path.insert(0, str(root / "default/voice"))
+
+from omarchy_voice.brain import DefaultAgentBrain
+
+log_file = tmp / "fake-claude-warm.jsonl"
+fake_bin = tmp / "fake-claude-warm.py"
+fake_bin.write_text(
+    """#!/usr/bin/env python3
+import json, os, sys
+log_path = sys.argv[1]
+pid = os.getpid()
+with open(log_path, "a", encoding="utf-8") as lf:
+    lf.write(json.dumps({"event": "spawn", "pid": pid}) + "\\n")
+turn = 0
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("type") == "control_request" and msg.get("request", {}).get("subtype") == "initialize":
+        resp = {
+            "type": "control_response",
+            "response": {
+                "request_id": msg["request_id"],
+                "subtype": "success",
+                "response": {"hooks_applied": True, "hook_on_failure_supported": True},
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\\n")
+        sys.stdout.flush()
+    elif msg.get("type") == "user":
+        turn += 1
+        content = msg["message"]["content"]
+        with open(log_path, "a", encoding="utf-8") as lf:
+            lf.write(json.dumps({"event": "user", "pid": pid, "turn": turn, "len": len(content), "has_sys": "Omarchy" in content}) + "\\n")
+        if "FAIL_NOW" in content:
+            sys.stdout.write(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True}) + "\\n")
+            sys.stdout.flush()
+            continue
+        reply = f"reply-{turn}-pid-{pid}"
+        sys.stdout.write(json.dumps({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": reply}}}) + "\\n")
+        sys.stdout.write(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": reply}) + "\\n")
+        sys.stdout.flush()
+""",
+    encoding="utf-8",
+)
+fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+# 1. Closing before warm_delay_secs spawns zero processes.
+short = DefaultAgentBrain("claude", allow_desktop_actions=True, confirm_destructive_actions=True, warm_delay_secs=2.0)
+with patch.object(DefaultAgentBrain, "_build_command", return_value=[sys.executable, str(fake_bin), str(log_file)]):
+    short.warm()
+    time.sleep(0.05)
+    short.close()
+assert not log_file.exists(), "closed warm brain should not spawn claude"
+
+# 2. Warm session initializes once, reuses the same PID across turns, sends compact delta on turn 2, and terminates on close.
+brain = DefaultAgentBrain("claude", allow_desktop_actions=True, confirm_destructive_actions=True, warm_delay_secs=0.02)
+with patch.object(DefaultAgentBrain, "_build_command", return_value=[sys.executable, str(fake_bin), str(log_file)]):
+    brain.warm()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and brain._warm_proc is None:
+        time.sleep(0.02)
+    assert brain._warm_proc is not None, "warm claude did not become ready"
+    warm_pid = brain._warm_proc.pid
+
+    r1 = "".join(brain.stream_reply("first question", []))
+    assert r1 == f"reply-1-pid-{warm_pid}", r1
+    assert brain._warm_proc is not None and brain._warm_proc.pid == warm_pid
+
+    history = [{"role": "user", "content": "first question"}, {"role": "assistant", "content": r1}]
+    r2 = "".join(brain.stream_reply("second question", history))
+    assert r2 == f"reply-2-pid-{warm_pid}", r2
+
+    # 3. Error turn tears down the process cleanly and respawns a new one rather than leaking state.
+    r3 = "".join(brain.stream_reply("FAIL_NOW", history))
+    assert "interrupted" in r3.lower(), r3
+    brain.close()
+
+events = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+spawns = [e for e in events if e["event"] == "spawn"]
+users = [e for e in events if e["event"] == "user"]
+assert len(users) == 3, events
+assert users[0]["pid"] == users[1]["pid"] == warm_pid, users
+assert users[0]["has_sys"] is True and users[1]["has_sys"] is False, users
+assert len(spawns) >= 1 and spawns[0]["pid"] == warm_pid, spawns
+PY
+pass "DefaultAgentBrain pre-warms Claude lazily, reuses the live session across turns, and cleans up on close"
